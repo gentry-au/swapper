@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# claude-swap — Config-driven Claude account switcher
+# Accounts are stored in ~/.claude/.auth-vault/accounts.json
+# Credentials backed up per-account in ~/.claude/.auth-vault/<name>.keychain
+set -euo pipefail
+
+VAULT="$HOME/.claude/.auth-vault"
+CONFIG="$VAULT/accounts.json"
+ACTIVE_FILE="$VAULT/.active"
+KEYCHAIN_SERVICE="Claude Code-credentials"
+
+mkdir -p "$VAULT"
+
+# ── Config helpers ──────────────────────────────────────
+
+load_config() {
+  [ -f "$CONFIG" ] && cat "$CONFIG" || echo '{"accounts":{}}'
+}
+
+save_config() {
+  local json="$1"
+  echo "$json" > "$CONFIG"
+  chmod 600 "$CONFIG"
+}
+
+get_account_field() {
+  local name="$1" field="$2"
+  load_config | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+acct = d.get('accounts', {}).get('$name', {})
+print(acct.get('$field', ''))
+" 2>/dev/null
+}
+
+list_accounts() {
+  load_config | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+accounts = d.get('accounts', {})
+if not accounts:
+    print('No accounts configured. Use: claude-swap add <name> --email <email>')
+    sys.exit(0)
+active = open('$ACTIVE_FILE').read().strip() if __import__('os').path.exists('$ACTIVE_FILE') else ''
+for name, info in sorted(accounts.items()):
+    marker = ' ←' if name == active else ''
+    browser = info.get('browser', 'default')
+    has_creds = '✓' if __import__('os').path.exists(f'$VAULT/{name}.keychain') else '✗'
+    print(f'  {has_creds} {name:15s} {info[\"email\"]:35s} browser={browser}{marker}')
+" 2>/dev/null
+}
+
+# ── Commands ────────────────────────────────────────────
+
+cmd_add() {
+  local name="" email="" browser="default"
+  # Parse args
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --email|-e) email="$2"; shift 2;;
+      --browser|-b) browser="$2"; shift 2;;
+      *) [ -z "$name" ] && name="$1" && shift || { echo "Unknown arg: $1" >&2; exit 1; };;
+    esac
+  done
+  if [ -z "$name" ] || [ -z "$email" ]; then
+    echo "Usage: claude-swap add <name> --email <email> [--browser <browser>]"
+    echo "  browser: Safari, Chrome, 'Brave Browser', Firefox, Arc, Dia, default"
+    exit 1
+  fi
+  # Save to config
+  local config
+  config=$(load_config)
+  config=$(echo "$config" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+d.setdefault('accounts', {})['$name'] = {'email': '$email', 'browser': '$browser'}
+print(json.dumps(d, indent=2))
+")
+  save_config "$config"
+  echo "Added account '$name' ($email, browser=$browser)"
+  echo "Now run: claude-swap login $name"
+}
+
+cmd_remove() {
+  local name="$1"
+  local config
+  config=$(load_config)
+  config=$(echo "$config" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+d.get('accounts', {}).pop('$name', None)
+print(json.dumps(d, indent=2))
+")
+  save_config "$config"
+  rm -f "$VAULT/${name}.keychain" "$VAULT/${name}.email"
+  echo "Removed account '$name'"
+}
+
+cmd_login() {
+  local name="$1"
+  local email browser
+  email=$(get_account_field "$name" "email")
+  browser=$(get_account_field "$name" "browser")
+  if [ -z "$email" ]; then
+    echo "Account '$name' not found. Use: claude-swap add $name --email <email>" >&2; exit 1
+  fi
+  echo "Logging in as $email..."
+  if [ "$browser" != "default" ] && [ -n "$browser" ]; then
+    # Force OAuth URL to open in the specified browser
+    local tmp_opener
+    tmp_opener=$(mktemp)
+    chmod +x "$tmp_opener"
+    printf '#!/bin/bash\nopen -a "%s" "$1"\n' "$browser" > "$tmp_opener"
+    BROWSER="$tmp_opener" claude auth login --email "$email"
+    rm -f "$tmp_opener"
+  else
+    claude auth login --email "$email"
+  fi
+  # Save credentials from Keychain
+  cmd_save "$name"
+  # Mark active
+  printf "%s" "$name" > "$ACTIVE_FILE"
+  echo "Logged in and saved as '$name' ($email)"
+}
+
+cmd_save() {
+  local name="$1"
+  local email
+  email=$(get_account_field "$name" "email")
+  if [ -z "$email" ]; then
+    echo "Account '$name' not found." >&2; exit 1
+  fi
+  # Extract credentials from Keychain
+  local creds
+  creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$email" -w 2>/dev/null || echo "")
+  if [ -z "$creds" ]; then
+    # Try without account filter (some versions store differently)
+    creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || echo "")
+  fi
+  if [ -n "$creds" ]; then
+    echo "$creds" > "$VAULT/${name}.keychain"
+    chmod 600 "$VAULT/${name}.keychain"
+    echo "$email" > "$VAULT/${name}.email"
+    echo "Saved credentials for '$name' ($email)"
+  else
+    echo "No credentials found in Keychain for $email. Login first: claude-swap login $name" >&2
+  fi
+}
+
+cmd_use() {
+  local name="$1"
+  local email
+  email=$(get_account_field "$name" "email")
+  if [ -z "$email" ]; then
+    echo "Account '$name' not found." >&2; exit 1
+  fi
+  local keyfile="$VAULT/${name}.keychain"
+  if [ ! -f "$keyfile" ]; then
+    echo "No saved credentials for '$name'. Run: claude-swap login $name" >&2; exit 1
+  fi
+  local payload
+  payload=$(cat "$keyfile" | tr -d '\n')
+  # Remove any existing credential, then add the saved one
+  security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$email" >/dev/null 2>&1 || true
+  security add-generic-password -s "$KEYCHAIN_SERVICE" -a "$email" -w "$payload" 2>/dev/null || {
+    echo "Failed to write to Keychain. Try: claude-swap login $name" >&2; exit 1
+  }
+  printf "%s" "$name" > "$ACTIVE_FILE"
+  echo "Switched to '$name' ($email). New CLI sessions will use this account."
+}
+
+cmd_which() {
+  local active="none"
+  [ -f "$ACTIVE_FILE" ] && active=$(cat "$ACTIVE_FILE")
+  local email
+  email=$(get_account_field "$active" "email")
+  if [ -n "$email" ]; then
+    echo "$active ($email)"
+  else
+    echo "$active (unknown)"
+  fi
+}
+
+# ── Main ────────────────────────────────────────────────
+
+if [ $# -lt 1 ]; then
+  echo "claude-swap — Claude account switcher"
+  echo ""
+  echo "Commands:"
+  echo "  add <name> --email <email> [--browser <app>]   Register an account"
+  echo "  remove <name>                                   Remove an account"
+  echo "  login <name>                                    OAuth login + save credentials"
+  echo "  use <name>                                      Switch to saved credentials"
+  echo "  save <name>                                     Save current Keychain creds"
+  echo "  list                                            List all accounts"
+  echo "  which                                           Show active account"
+  echo ""
+  echo "Examples:"
+  echo "  claude-swap add work --email alice@company.com --browser Chrome"
+  echo "  claude-swap add personal --email alice@gmail.com --browser Safari"
+  echo "  claude-swap login work"
+  echo "  claude-swap use personal"
+  exit 0
+fi
+
+case "$1" in
+  add)     shift; cmd_add "$@";;
+  remove)  cmd_remove "$2";;
+  login)   cmd_login "$2";;
+  save)    cmd_save "$2";;
+  use)     cmd_use "$2";;
+  list)    list_accounts;;
+  which)   cmd_which;;
+  help|--help|-h)
+    "$0";;  # recurse with no args to show usage
+  *)
+    echo "Unknown command '$1'. Run 'claude-swap' for help." >&2; exit 1;;
+esac
