@@ -9,6 +9,19 @@ CONFIG="$VAULT/accounts.json"
 ACTIVE_FILE="$VAULT/.active"
 KEYCHAIN_SERVICE="Claude Code-credentials"
 
+# Resolve `claude` binary — interactive aliases (e.g. ~/.zshrc) aren't visible
+# inside non-interactive bash scripts, so look up the binary explicitly.
+if [ -n "${CLAUDE_BIN:-}" ] && [ -x "$CLAUDE_BIN" ]; then
+  :
+elif command -v claude >/dev/null 2>&1; then
+  CLAUDE_BIN="$(command -v claude)"
+elif [ -x "$HOME/.claude/local/claude" ]; then
+  CLAUDE_BIN="$HOME/.claude/local/claude"
+else
+  echo "claude binary not found. Set CLAUDE_BIN or install Claude CLI." >&2
+  exit 1
+fi
+
 mkdir -p "$VAULT"
 
 # ── Config helpers ──────────────────────────────────────
@@ -105,16 +118,38 @@ cmd_login() {
     echo "Account '$name' not found. Use: claude-swap add $name --email <email>" >&2; exit 1
   fi
   echo "Logging in as $email..."
+  # Don't let claude's exit code abort the post-login save (claude can return
+  # non-zero for transient browser-handoff issues even when auth succeeds).
+  set +e
   if [ "$browser" != "default" ] && [ -n "$browser" ]; then
     # Force OAuth URL to open in the specified browser
     local tmp_opener
     tmp_opener=$(mktemp)
     chmod +x "$tmp_opener"
     printf '#!/bin/bash\nopen -a "%s" "$1"\n' "$browser" > "$tmp_opener"
-    BROWSER="$tmp_opener" claude auth login --email "$email"
+    BROWSER="$tmp_opener" "$CLAUDE_BIN" auth login --email "$email"
     rm -f "$tmp_opener"
   else
-    claude auth login --email "$email"
+    "$CLAUDE_BIN" auth login --email "$email"
+  fi
+  set -e
+  # Verify auth actually worked before saving — match the email we logged in as
+  local status_email
+  status_email=$("$CLAUDE_BIN" auth status 2>/dev/null | python3 -c "
+import json, sys
+try:
+    d = json.load(sys.stdin)
+    if d.get('loggedIn'):
+        print(d.get('email', ''))
+except Exception:
+    pass
+" 2>/dev/null)
+  if [ -z "$status_email" ]; then
+    echo "Login did not complete (claude auth status reports not logged in). Try again." >&2
+    exit 1
+  fi
+  if [ "$status_email" != "$email" ]; then
+    echo "Warning: claude is logged in as '$status_email', not '$email'. Continuing save anyway." >&2
   fi
   # Save credentials from Keychain
   cmd_save "$name"
